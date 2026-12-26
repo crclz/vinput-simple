@@ -54,7 +54,7 @@ class DbusLaneSinkBase : public LaneEventSink {
 public:
   explicit DbusLaneSinkBase(DbusService* dbus) : dbus_(dbus) {}
 
-  void OnNotification(const vinput::notify::Notification& notification) final {
+  void OnNotification(const vinput::notify::Notification& notification) override {
     if (dbus_ != nullptr) {
       dbus_->EmitDesktopNotification(notification);
     }
@@ -105,9 +105,22 @@ public:
   }
 
   void OnRecognitionResult(const vinput::result::Payload& payload, bool ime) override {
-    EmitImeResult(payload, ime);
+    if (ime && Dbus() != nullptr) {
+      if (payload.commitText.empty()) {
+        Dbus()->EmitOverlayResult(vinput::dbus::kOverlayResultNoContent, {});
+      } else {
+        Dbus()->EmitRecognitionResultForFcitx(vinput::result::Serialize(payload),
+                                              payload.commitText);
+      }
+    }
     if (!payload.commitText.empty() && broadcast_) {
       broadcast_(vinput::client::SerializeCommittedEvent(payload, ime));
+    }
+  }
+
+  void OnNotification(const vinput::notify::Notification& notification) override {
+    if (Dbus() != nullptr) {
+      Dbus()->EmitOverlayResult(vinput::dbus::kOverlayResultError, notification.body);
     }
   }
 

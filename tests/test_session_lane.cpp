@@ -343,8 +343,8 @@ void TestFastReleaseBeforeFirstBuffer() {
   TEST_ASSERT(lane.Stop(true, "").ok);
   TEST_ASSERT(lane.CurrentPhase() == LanePhase::Stopping);
 
-  // Deliver 8500 silent samples after Stop was already requested.
-  const std::vector<int16_t> pcm(8500, 0);
+  // Deliver normal non-zero samples after Stop was already requested.
+  const std::vector<int16_t> pcm(8500, 100);
   source.PushSamples(pcm);
   PumpUntilIdle(lane);
 
@@ -615,7 +615,7 @@ void TestStreamErrorAndShutdownInterrupt() {
 
   // Now start a recording that enters Inferring and blocks in Finish(), then call Shutdown().
   TEST_ASSERT(lane.Start(true, false).ok);
-  const std::vector<int16_t> pcm(8500, 0);
+  const std::vector<int16_t> pcm(8500, 100);
   source.PushSamples(pcm);
   for (int i = 0; i < 50 && lane.CurrentPhase() != LanePhase::Recording; ++i) {
     lane.ProcessPendingEvents();
@@ -676,7 +676,7 @@ void TestInjectTextDuringRecording() {
   }
 
   // The recording still finishes normally and delivers its own result afterwards.
-  const std::vector<int16_t> pcm(8500, 0);
+  const std::vector<int16_t> pcm(8500, 100);
   source.PushSamples(pcm);
   TEST_ASSERT(lane.Stop(true, "").ok);
   PumpUntilIdle(lane);
@@ -822,7 +822,110 @@ void TestStreamingMidSessionFinalUpdatedByFinishTail() {
   TEST_ASSERT(sink.Results()[0].first.commitText == "first part tail");
 }
 
-void TestAllZeroCaptureWarningNotification() {
+void TestRecordingDurationLimit() {
+  MockAudioInputSource source(15, 16000);
+  RecordingSink sink;
+  auto session_state = std::make_shared<ScriptedSession::SharedState>();
+
+  SessionLaneDependencies deps{
+      .audio_source = &source,
+      .event_sink = &sink,
+      .load_config = [] { return MakeTestConfig(); },
+      .create_asr_session =
+          [&](const CoreConfig&, BackendDescriptor* desc, std::string*,
+              const std::function<void()>&) {
+            desc->capabilities.audio_delivery_mode = AudioDeliveryMode::Buffered;
+            return std::make_unique<ScriptedSession>(session_state);
+          },
+      .run_postprocess =
+          [](const PostprocessRequest& req, const CoreConfig&, const std::function<void()>&,
+             const std::atomic<bool>*) {
+            RecognitionPipelineResult res;
+            res.payload.commitText = req.text;
+            return res;
+          },
+      .warn_on_clipped_head = false,
+      .max_recording_duration = std::chrono::milliseconds(30),
+      .finalization_timeout = std::chrono::milliseconds(500),
+  };
+
+  SessionLane lane(std::move(deps));
+  TEST_ASSERT(lane.Start(true, false).ok);
+  source.PushSamples(std::vector<int16_t>(8500, 100));
+  for (int i = 0; i < 50 && lane.CurrentPhase() != LanePhase::Recording; ++i) {
+    lane.ProcessPendingEvents();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  TEST_ASSERT(lane.CurrentPhase() == LanePhase::Recording);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  PumpUntilIdle(lane);
+  TEST_ASSERT(lane.IsIdle());
+  TEST_ASSERT(sink.Results().size() == 1);
+  TEST_ASSERT(sink.Results()[0].first.commitText == "ok");
+}
+
+void TestFinalizationTimeoutCancelsInFlightRecognition() {
+  MockAudioInputSource source(15, 16000);
+  RecordingSink sink;
+  auto session_state = std::make_shared<ScriptedSession::SharedState>();
+  session_state->block_finish_until_interrupt = true;
+
+  SessionLaneDependencies deps{
+      .audio_source = &source,
+      .event_sink = &sink,
+      .load_config = [] { return MakeTestConfig(); },
+      .create_asr_session =
+          [&](const CoreConfig&, BackendDescriptor* desc, std::string*,
+              const std::function<void()>&) {
+            desc->capabilities.audio_delivery_mode = AudioDeliveryMode::Buffered;
+            return std::make_unique<ScriptedSession>(session_state);
+          },
+      .run_postprocess =
+          [](const PostprocessRequest& req, const CoreConfig&, const std::function<void()>&,
+             const std::atomic<bool>*) {
+            RecognitionPipelineResult res;
+            res.payload.commitText = req.text;
+            return res;
+          },
+      .warn_on_clipped_head = false,
+      .max_recording_duration = std::chrono::seconds(3),
+      .finalization_timeout = std::chrono::milliseconds(40),
+  };
+
+  SessionLane lane(std::move(deps));
+  TEST_ASSERT(lane.Start(true, false).ok);
+  source.PushSamples(std::vector<int16_t>(8500, 100));
+  for (int i = 0; i < 50 && lane.CurrentPhase() != LanePhase::Recording; ++i) {
+    lane.ProcessPendingEvents();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  TEST_ASSERT(lane.CurrentPhase() == LanePhase::Recording);
+  TEST_ASSERT(lane.Stop(true, "").ok);
+  {
+    std::unique_lock<std::mutex> lock(session_state->mutex);
+    TEST_ASSERT(session_state->cv.wait_for(lock, std::chrono::seconds(2),
+                                           [&] { return session_state->finish_entered; }));
+  }
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  for (int i = 0; i < 100 && !lane.IsIdle(); ++i) {
+    lane.ProcessPendingEvents();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  TEST_ASSERT(lane.IsIdle());
+  TEST_ASSERT(session_state->cancelled);
+  TEST_ASSERT(sink.Results().empty());
+  TEST_ASSERT(!sink.Notifications().empty());
+  TEST_ASSERT(sink.Notifications()[0].level == vinput::notify::NotificationLevel::Error);
+}
+
+void TestAllZeroCaptureIsSilentEmptyResult() {
+  struct Outcome {
+    std::vector<vinput::notify::Notification> notifications;
+    std::vector<std::pair<vinput::result::Payload, bool>> results;
+    std::vector<std::pair<vinput::dbus::Status, bool>> statuses;
+  };
   auto run_case = [](bool ime, const std::vector<int16_t>& samples) {
     MockAudioInputSource source(15, 16000);
     RecordingSink sink;
@@ -858,22 +961,37 @@ void TestAllZeroCaptureWarningNotification() {
     TEST_ASSERT(lane.Stop(ime, "").ok);
     PumpUntilIdle(lane);
     TEST_ASSERT(lane.IsIdle());
-    return sink.Notifications();
+    return Outcome{
+        .notifications = sink.Notifications(),
+        .results = sink.Results(),
+        .statuses = sink.Statuses(),
+    };
   };
 
-  // Interactive IME capture with >= kMinSamplesForRecognition all-zero samples emits one warning.
-  const auto ime_zero_notes = run_case(true, std::vector<int16_t>(8500, 0));
-  TEST_ASSERT(ime_zero_notes.size() == 1);
-  TEST_ASSERT(ime_zero_notes[0].level == vinput::notify::NotificationLevel::Warning);
+  // All-zero IME audio is a silent empty result: no inference, plugin, or notification.
+  const auto ime_zero = run_case(true, std::vector<int16_t>(8500, 0));
+  TEST_ASSERT(ime_zero.notifications.empty());
+  TEST_ASSERT(ime_zero.results.size() == 1);
+  TEST_ASSERT(ime_zero.results[0].first.commitText.empty());
+  TEST_ASSERT(std::ranges::none_of(
+      ime_zero.statuses, [](const auto& entry) {
+        return entry.first == vinput::dbus::Status::Inferring;
+      }));
 
-  // Any non-zero sample (even minimal noise floor) suppresses the warning.
-  TEST_ASSERT(run_case(true, std::vector<int16_t>(8500, 1)).empty());
+  // Any non-zero sample still runs the normal recognition path.
+  const auto non_zero = run_case(true, std::vector<int16_t>(8500, 1));
+  TEST_ASSERT(non_zero.notifications.empty());
+  TEST_ASSERT(non_zero.results.size() == 1);
+  TEST_ASSERT(non_zero.results[0].first.commitText == "ok");
 
-  // Headless client captures do not emit interactive desktop warnings.
-  TEST_ASSERT(run_case(false, std::vector<int16_t>(8500, 0)).empty());
+  // Headless all-zero capture must not produce an interactive notification either.
+  TEST_ASSERT(run_case(false, std::vector<int16_t>(8500, 0)).notifications.empty());
 
-  // Short discarded taps do not warn.
-  TEST_ASSERT(run_case(true, std::vector<int16_t>(800, 0)).empty());
+  // Short discarded IME taps also complete silently with an empty result.
+  const auto short_tap = run_case(true, std::vector<int16_t>(800, 0));
+  TEST_ASSERT(short_tap.notifications.empty());
+  TEST_ASSERT(short_tap.results.size() == 1);
+  TEST_ASSERT(short_tap.results[0].first.commitText.empty());
 }
 
 } // namespace
@@ -890,7 +1008,9 @@ int main() {
   TestInjectTextDuringRecording();
   TestStreamingPushFailureDoesNotDeadlockConsumerLock();
   TestStreamingMidSessionFinalUpdatedByFinishTail();
-  TestAllZeroCaptureWarningNotification();
+  TestRecordingDurationLimit();
+  TestFinalizationTimeoutCancelsInFlightRecognition();
+  TestAllZeroCaptureIsSilentEmptyResult();
   std::printf("All test_session_lane passed!\n");
   return 0;
 }

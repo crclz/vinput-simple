@@ -58,6 +58,8 @@ struct SessionLaneDependencies {
   int shared_notify_fd = -1;
   bool warn_on_clipped_head = true;
   std::chrono::milliseconds first_buffer_ready_timeout{1500};
+  std::chrono::milliseconds max_recording_duration{std::chrono::minutes(3)};
+  std::chrono::milliseconds finalization_timeout{std::chrono::seconds(15)};
 };
 
 // Single-threaded Actor managing one recording/recognition/postprocessing lane.
@@ -139,6 +141,7 @@ private:
     std::optional<TimePoint> asr_ready_at;
     std::optional<TimePoint> recording_published_at;
     std::optional<TimePoint> stop_at;
+    std::optional<TimePoint> finalization_deadline;
   };
 
   struct FirstBufferEvent {
@@ -223,6 +226,9 @@ private:
                          std::string* error_out);
   std::size_t DrainTailOnStop();
   void CheckReadinessTimeout();
+  void CheckRecordingDurationLimit();
+  void CheckFinalizationTimeout();
+  void CancelInFlightWork();
   void MaybeCompleteReadiness();
   void FinishCaptureAndSubmitOrDiscard();
   void LogHeadGapMetrics(std::size_t total_samples, std::size_t dropped_samples) const;

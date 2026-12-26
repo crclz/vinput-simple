@@ -56,7 +56,7 @@ void ParseCommandLineLogLevel(int argc, char* argv[]) {
 }
 
 void WireDbusHandlers(DbusService& dbus, vinput::daemon::runtime::LaneSupervisor& supervisor,
-                      vinput::notify::NotificationBridge& notification_bridge) {
+                      vinput::notify::NotificationBridge& client_notification_bridge) {
   dbus.SetStartHandler([&]() { return supervisor.StartRecording(); });
 
   dbus.SetStartCommandHandler([&](const std::string& selected_text) {
@@ -82,7 +82,7 @@ void WireDbusHandlers(DbusService& dbus, vinput::daemon::runtime::LaneSupervisor
   dbus.SetStartClientHandler([&](const std::string& client_id) -> DbusService::MethodResult {
     std::string error;
     if (!vinput::client::Start(
-            client_id, &notification_bridge,
+            client_id, &client_notification_bridge,
             [&](std::string_view cid, std::string_view line) {
               supervisor.EnqueueClientLine(cid, line);
             },
@@ -96,7 +96,7 @@ void WireDbusHandlers(DbusService& dbus, vinput::daemon::runtime::LaneSupervisor
   dbus.SetStopClientHandler([&](const std::string& client_id) -> DbusService::MethodResult {
     supervisor.ReclaimLane(client_id);
     std::string error;
-    if (!vinput::client::Stop(client_id, &error, &notification_bridge)) {
+    if (!vinput::client::Stop(client_id, &error, &client_notification_bridge)) {
       return DbusService::MethodResult::Failure(error.empty() ? _("failed to stop client") : error);
     }
     return DbusService::MethodResult::Success();
@@ -160,7 +160,16 @@ int main(int argc, char* argv[]) {
   ParseCommandLineLogLevel(argc, argv);
 
   DbusService dbus;
-  vinput::notify::NotificationBridge notification_bridge([&dbus](const auto& n) {
+  // Provider and post-processing diagnostics belong to the active voice session
+  // and must be shown in the overlay rather than as desktop notifications.
+  vinput::notify::NotificationBridge provider_notification_bridge([&dbus](const auto& n) {
+    if (n.is_structured) {
+      dbus.EmitOverlayResult(vinput::dbus::kOverlayResultError, n.body);
+    }
+  });
+  // External client stderr is not a recording-session notification; keep the
+  // existing desktop notification behavior for it.
+  vinput::notify::NotificationBridge client_notification_bridge([&dbus](const auto& n) {
     if (n.is_structured) {
       dbus.EmitDesktopNotification(n);
     }
@@ -169,7 +178,7 @@ int main(int argc, char* argv[]) {
   auto startup_settings = LoadCoreConfig();
   NormalizeCoreConfig(&startup_settings);
   vinput::daemon::asr::RecognitionSessionManager recognition_manager(
-      &notification_bridge,
+      &provider_notification_bridge,
       [&dbus](const vinput::notify::Notification& n) { dbus.EmitDesktopNotification(n); });
 
   std::string asr_disabled_reason;
@@ -191,13 +200,13 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-  PostProcessor post_processor(&notification_bridge);
+  PostProcessor post_processor(&provider_notification_bridge);
 
   vinput::daemon::runtime::RecognitionPipeline recognition_pipeline(&post_processor);
   vinput::daemon::runtime::LaneSupervisor supervisor(&capture, &dbus, &recognition_manager,
                                                      &recognition_pipeline);
 
-  WireDbusHandlers(dbus, supervisor, notification_bridge);
+  WireDbusHandlers(dbus, supervisor, client_notification_bridge);
 
   std::string dbus_error;
   if (!dbus.Start(&dbus_error)) {
@@ -208,7 +217,7 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
-  vinput::client::AutoStart(startup_settings, &notification_bridge,
+  vinput::client::AutoStart(startup_settings, &client_notification_bridge,
                             [&](std::string_view cid, std::string_view line) {
                               supervisor.EnqueueClientLine(cid, line);
                             });

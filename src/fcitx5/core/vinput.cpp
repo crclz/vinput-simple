@@ -257,10 +257,6 @@ void VinputEngine::onInputContextFocusOut(fcitx::InputContext* ic) {
 }
 
 void VinputEngine::registerEventHandlers() {
-  eventHandlers_.emplace_back(instance_->watchEvent(
-      fcitx::EventType::InputContextKeyEvent, fcitx::EventWatcherPhase::PreInputMethod,
-      [this](fcitx::Event& event) { handleKeyEvent(event); }));
-
   eventHandlers_.emplace_back(
       instance_->watchEvent(fcitx::EventType::InputContextCreated,
                             fcitx::EventWatcherPhase::PreInputMethod, [this](fcitx::Event& event) {
@@ -303,7 +299,7 @@ void VinputEngine::connectDBus() {
   auto* dbus_addon = instance_->addonManager().addon("dbus");
   if (dbus_addon != nullptr) {
     bus_ = dbus_addon->call<fcitx::IDBusModule::bus>();
-    setupDBusWatcher();
+    setupDBusService();
   }
 }
 
@@ -336,6 +332,12 @@ VinputEngine::~VinputEngine() {
   status_slot_.reset();
   partial_slot_.reset();
   result_slot_.reset();
+
+  if (bus_ != nullptr && fcitx_service_name_owned_) {
+    bus_->releaseName(kFcitxBusName);
+    fcitx_service_name_owned_ = false;
+  }
+  delivery_service_.reset();
 
   event_dispatcher_.detach();
   bus_ = nullptr;

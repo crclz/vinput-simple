@@ -101,10 +101,10 @@ void TestSilentSessionReapsChild() {
   const int child_pid = ReadPidFileWithRetry(pid_file);
   ExpectTrue(child_pid > 0, "Failed to read child pid file for silent session");
 
-  // Finish session with no text; returns false because no text was produced
+  // An empty transcript is a successful no-content outcome.
   const bool finish_ok = session->Finish(&error);
-  ExpectTrue(!finish_ok, "Finish should return false for silent session with no text");
-  ExpectTrue(!error.empty(), "Error message should not be empty");
+  ExpectTrue(finish_ok, "Finish should succeed for silent session with no text");
+  ExpectTrue(error.empty(), "Empty transcript must not report an error");
 
   auto events = session->PollEvents();
   ExpectTrue(!events.empty(), "Events should not be empty");
@@ -118,7 +118,7 @@ void TestSilentSessionReapsChild() {
       saw_completed_event = true;
     }
   }
-  ExpectTrue(saw_error_event, "Expected Error event in silent session");
+  ExpectTrue(!saw_error_event, "Empty transcript must not emit an Error event");
   ExpectTrue(saw_completed_event, "Expected Completed event in silent session");
 
   // Verify child was reaped and is not a zombie
@@ -279,7 +279,7 @@ void TestOutputEofWait(bool produce_final, int id) {
   ExpectTrue(wall_ms >= (produce_final ? 100 : 300), "EOF fixture should exercise wait state");
   ExpectTrue(wall_ms < 3000, "EOF wait should preserve bounded completion");
   ExpectTrue(cpu_ms < 120.0, "EOF wait should not burn an entire CPU core");
-  ExpectTrue(finished == produce_final, "Final-result success semantics must be unchanged");
+  ExpectTrue(finished, "An empty final-result transcript is still a successful completion");
 
   const auto events = session->PollEvents();
   int final_events = 0;
@@ -298,7 +298,7 @@ void TestOutputEofWait(bool produce_final, int id) {
     }
   }
   ExpectTrue(final_events == (produce_final ? 1 : 0), "Final event count must be preserved");
-  ExpectTrue(error_events == (produce_final ? 0 : 1), "Error event count must be preserved");
+  ExpectTrue(error_events == 0, "Empty transcripts must not emit an Error event");
   ExpectTrue(completed_events == 1, "Completed must be emitted exactly once");
   AssertChildAlreadyReaped(child_pid);
   std::cout << "EOF wait: wall=" << wall_ms << "ms CPU=" << cpu_ms << "ms\n";
@@ -724,7 +724,7 @@ void TestPrematureExitErrorReporting() {
              "error message should report precise premature exit code 42: " + error);
 }
 
-void TestEarlyClosedReportsFailure() {
+void TestEarlyClosedEmptySuccess() {
   CommandAsrProvider provider;
   provider.id = "test-early-closed-provider";
   provider.command = "/bin/sh";
@@ -741,15 +741,14 @@ void TestEarlyClosedReportsFailure() {
   // PushAudio drains the early "closed" event
   ExpectTrue(session->PushAudio(std::span<const int16_t>{}, &error), "PushAudio failed");
 
-  // First Finish with nullptr must detect failure without dropping error text
-  ExpectTrue(!session->Finish(nullptr),
-             "Finish(nullptr) must report failure when closed early without text");
+  // First Finish with nullptr still completes successfully for an empty transcript.
+  ExpectTrue(session->Finish(nullptr),
+             "Finish(nullptr) must succeed when closed early without text");
 
-  // Subsequent Finish calls must preserve the failure result and provide error text
+  // Subsequent Finish calls must preserve the empty successful result.
   std::string second_error;
-  ExpectTrue(!session->Finish(&second_error), "Subsequent Finish must continue to fail");
-  ExpectTrue(second_error == "Streaming ASR provider returned no text.",
-             "Subsequent Finish preserves exact error message even after Finish(nullptr)");
+  ExpectTrue(session->Finish(&second_error), "Subsequent Finish must continue to succeed");
+  ExpectTrue(second_error.empty(), "No error should be reported for an empty transcript");
 }
 
 void TestStderrLocalizedTitleFromCache() {
@@ -974,7 +973,7 @@ int main() {
   TestStderrPipedToNotificationBridge();
   TestKilledByUsVsAbnormalExit();
   TestPrematureExitErrorReporting();
-  TestEarlyClosedReportsFailure();
+  TestEarlyClosedEmptySuccess();
   TestStderrLocalizedTitleFromCache();
   TestMultipleFinalsAwaitClosedAfterFinish();
   TestMidSessionFinalFollowedByCleanCloseAfterFinish();

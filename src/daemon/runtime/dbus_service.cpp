@@ -1,11 +1,13 @@
 #include "dbus_service.h"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
 #include <mutex>
+#include <span>
 #include <string>
 #include <sys/eventfd.h>
 #include <systemd/sd-bus-vtable.h>
@@ -18,6 +20,7 @@
 #include "common/i18n.h"
 #include "common/notify/notification_bridge.h"
 #include "common/utils/debug_log.h"
+#include "common/utils/process_utils.h"
 
 #include "daemon/notify/desktop_notification_sender.h"
 
@@ -39,6 +42,12 @@ DbusService::~DbusService() {
 
 namespace {
 
+std::uint64_t MonotonicMilliseconds() {
+  return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now().time_since_epoch())
+                                        .count());
+}
+
 int ReplyWithMethodResult(sd_bus_message* m, sd_bus_error* error,
                           const DbusService::MethodResult& result, const char* reply_signature) {
   if (!result.ok) {
@@ -51,11 +60,110 @@ int ReplyWithMethodResult(sd_bus_message* m, sd_bus_error* error,
   return sd_bus_reply_method_return(m, reply_signature, result.payload.c_str());
 }
 
+std::string DeliverTextToFcitx(sd_bus* bus, const std::string& text) {
+  if (bus == nullptr || text.empty()) {
+    return kDeliveryResultFailed;
+  }
+
+  sd_bus_message* call = nullptr;
+  int ret = sd_bus_message_new_method_call(bus, &call, kFcitxBusName, kFcitxObjectPath,
+                                           kFcitxInterface, kFcitxMethodDeliverText);
+  if (ret < 0) {
+    VLOG_WARN("failed to create Fcitx delivery call: {}", strerror(-ret));
+    return kDeliveryResultFailed;
+  }
+
+  ret = sd_bus_message_append(call, "s", text.c_str());
+  if (ret < 0) {
+    VLOG_WARN("failed to append Fcitx delivery text: {}", strerror(-ret));
+    sd_bus_message_unref(call);
+    return kDeliveryResultFailed;
+  }
+
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message* reply = nullptr;
+  ret = sd_bus_call(bus, call, 1000ULL * 1000ULL, &error, &reply);
+  if (ret < 0) {
+    VLOG_WARN("Fcitx delivery call failed: {}", error.message != nullptr ? error.message : strerror(-ret));
+    sd_bus_error_free(&error);
+    sd_bus_message_unref(call);
+    return kDeliveryResultFailed;
+  }
+  sd_bus_error_free(&error);
+
+  const char* value = nullptr;
+  std::string result = kDeliveryResultFailed;
+  if (sd_bus_message_read(reply, "s", &value) >= 0 && value != nullptr) {
+    if (value == std::string(kDeliveryResultInserted) ||
+        value == std::string(kDeliveryResultClipboardSaved) ||
+        value == std::string(kDeliveryResultFailed)) {
+      result = value;
+    }
+  }
+  if (reply != nullptr) {
+    sd_bus_message_unref(reply);
+  }
+  sd_bus_message_unref(call);
+  return result;
+}
+
+bool WriteClipboardViaKlipper(sd_bus* bus, const std::string& text) {
+  if (bus == nullptr) {
+    return false;
+  }
+  sd_bus_message* call = nullptr;
+  int ret = sd_bus_message_new_method_call(
+      bus, &call, "org.kde.klipper", "/klipper", "org.kde.klipper.klipper",
+      "setClipboardContents");
+  if (ret < 0) {
+    return false;
+  }
+  ret = sd_bus_message_append(call, "s", text.c_str());
+  if (ret < 0) {
+    sd_bus_message_unref(call);
+    return false;
+  }
+  sd_bus_error error = SD_BUS_ERROR_NULL;
+  sd_bus_message* reply = nullptr;
+  ret = sd_bus_call(bus, call, 500ULL * 1000ULL, &error, &reply);
+  if (reply != nullptr) {
+    sd_bus_message_unref(reply);
+  }
+  sd_bus_error_free(&error);
+  sd_bus_message_unref(call);
+  return ret >= 0;
+}
+
+bool WriteClipboardViaWlCopy(const std::string& text) {
+  vinput::process::CommandSpec spec;
+  spec.command = "/usr/bin/wl-copy";
+  spec.args = {"--type", "text/plain;charset=utf-8"};
+  spec.timeout_ms = 1500;
+  const auto bytes = std::as_bytes(std::span<const char>(text.data(), text.size()));
+  const auto result = vinput::process::Run(spec, bytes);
+  if (result.launch_failed || result.timed_out || result.exit_code != 0) {
+    VLOG_WARN("wl-copy failed: launch_failed={} timed_out={} exit_code={}",
+              result.launch_failed, result.timed_out, result.exit_code);
+    return false;
+  }
+  return true;
+}
+
+bool WriteSystemClipboard(sd_bus* bus, const std::string& text) {
+  if (text.empty()) {
+    return false;
+  }
+  if (WriteClipboardViaKlipper(bus, text)) {
+    return true;
+  }
+  return WriteClipboardViaWlCopy(text);
+}
+
 } // namespace
 
 static const sd_bus_vtable vtable[] = {
     SD_BUS_VTABLE_START(0),
-    SD_BUS_METHOD(kMethodStartRecording, "", "", &DbusService::handleStartRecording,
+    SD_BUS_METHOD(kMethodStartRecording, "", "s", &DbusService::handleStartRecording,
                   SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_METHOD(kMethodStartCommandRecording, "s", "", &DbusService::handleStartCommandRecording,
                   SD_BUS_VTABLE_UNPRIVILEGED),
@@ -78,6 +186,9 @@ static const sd_bus_vtable vtable[] = {
     SD_BUS_METHOD(kMethodTranscribeStream, "hsb", "s", &DbusService::handleTranscribeStream,
                   SD_BUS_VTABLE_UNPRIVILEGED),
     SD_BUS_SIGNAL(kSignalRecognitionResult, "s", 0),
+    SD_BUS_SIGNAL(kSignalDeliveryResult, "s", 0),
+    SD_BUS_SIGNAL(kSignalOverlayReset, "s", 0),
+    SD_BUS_SIGNAL(kSignalOverlayResult, "ss", 0),
     SD_BUS_SIGNAL(kSignalRecognitionPartial, "s", 0),
     SD_BUS_SIGNAL(kSignalStatusChanged, "s", 0),
     SD_BUS_SIGNAL(kSignalStreamEvent, "ss", 0),
@@ -160,6 +271,23 @@ void DbusService::FlushEmitQueue() {
       sd_bus_emit_signal(bus_, kObjectPath, kInterface, kSignalRecognitionResult, "s",
                          item.payload.c_str());
       break;
+    case PendingEmit::Type::ResultForFcitx: {
+      sd_bus_emit_signal(bus_, kObjectPath, kInterface, kSignalRecognitionResult, "s",
+                         item.payload.c_str());
+
+      std::string delivery = DeliverTextToFcitx(bus_, item.delivery_text);
+      if (delivery == kDeliveryResultClipboardSaved &&
+          !WriteSystemClipboard(bus_, item.delivery_text)) {
+        delivery = kDeliveryResultClipboardFailed;
+      }
+      sd_bus_emit_signal(bus_, kObjectPath, kInterface, kSignalDeliveryResult, "s",
+                         delivery.c_str());
+      break;
+    }
+    case PendingEmit::Type::OverlayResult:
+      sd_bus_emit_signal(bus_, kObjectPath, kInterface, kSignalOverlayResult, "ss",
+                         item.overlay_kind.c_str(), item.payload.c_str());
+      break;
     case PendingEmit::Type::Partial:
       sd_bus_emit_signal(bus_, kObjectPath, kInterface, kSignalRecognitionPartial, "s",
                          item.payload.c_str());
@@ -198,6 +326,23 @@ void DbusService::EnqueueEmit(PendingEmit item) {
 void DbusService::EmitRecognitionResult(const std::string& text) {
   PendingEmit item;
   item.type = PendingEmit::Type::Result;
+  item.payload = text;
+  EnqueueEmit(std::move(item));
+}
+
+void DbusService::EmitRecognitionResultForFcitx(const std::string& payload,
+                                                const std::string& commit_text) {
+  PendingEmit item;
+  item.type = PendingEmit::Type::ResultForFcitx;
+  item.payload = payload;
+  item.delivery_text = commit_text;
+  EnqueueEmit(std::move(item));
+}
+
+void DbusService::EmitOverlayResult(const std::string& kind, const std::string& text) {
+  PendingEmit item;
+  item.type = PendingEmit::Type::OverlayResult;
+  item.overlay_kind = kind;
   item.payload = text;
   EnqueueEmit(std::move(item));
 }
@@ -304,11 +449,23 @@ int DbusService::handleTranscribeStream(sd_bus_message* m, void* userdata, sd_bu
 
 int DbusService::handleStartRecording(sd_bus_message* m, void* userdata, sd_bus_error* error) {
   auto* self = static_cast<DbusService*>(userdata);
+  const bool lane_idle =
+      !self->status_handler_ || self->status_handler_() == vinput::dbus::kStatusIdle;
+  std::string start_ms;
+  if (lane_idle) {
+    start_ms = std::to_string(MonotonicMilliseconds());
+    (void)sd_bus_emit_signal(self->bus_, kObjectPath, kInterface, kSignalOverlayReset, "s",
+                             start_ms.c_str());
+  }
+
   MethodResult result;
   if (self->start_handler_) {
     result = self->start_handler_();
   }
-  return ReplyWithMethodResult(m, error, result, "");
+  if (result.ok && lane_idle) {
+    result.payload = start_ms;
+  }
+  return ReplyWithMethodResult(m, error, result, "s");
 }
 
 int DbusService::handleStartCommandRecording(sd_bus_message* m, void* userdata,

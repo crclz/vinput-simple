@@ -9,6 +9,7 @@
 #include <fcitx-config/rawconfig.h>
 #include <fcitx-utils/dbus/bus.h>
 #include <fcitx-utils/dbus/message.h>
+#include <fcitx-utils/dbus/objectvtable.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/eventdispatcher.h>
 #include <fcitx-utils/handlertable.h>
@@ -84,6 +85,7 @@ public:
 
   void handleRecognitionPartial(const std::string& transcript_text);
   void handleRecognitionResultPayload(const std::string& payload_text);
+  std::string DeliverTextToFocusedContext(const std::string& text);
   void onInputContextFocusIn(fcitx::InputContext* ic);
   void onInputContextFocusOut(fcitx::InputContext* ic);
   void enterRecordingStateForTest(fcitx::InputContext* ic, const fcitx::Key& trigger = fcitx::Key(),
@@ -121,6 +123,7 @@ private:
   void scheduleStopRecording();
   void finishStopRecording();
   void setupDBusWatcher();
+  void setupDBusService();
   bool callStartRecording();
   bool callStartCommandRecording(const std::string& selected_text);
   // Shared StartRecording/StartCommandRecording flow. Callers own the
@@ -195,6 +198,8 @@ private:
   fcitx::EventDispatcher event_dispatcher_;
   std::vector<std::unique_ptr<fcitx::HandlerTableEntry<fcitx::EventHandler>>> eventHandlers_;
   fcitx::dbus::Bus* bus_ = nullptr;
+  std::unique_ptr<fcitx::dbus::ObjectVTableBase> delivery_service_;
+  bool fcitx_service_name_owned_ = false;
   std::unique_ptr<fcitx::dbus::Slot> result_slot_;
   std::unique_ptr<fcitx::dbus::Slot> partial_slot_;
   std::unique_ptr<fcitx::dbus::Slot> status_slot_;
@@ -222,9 +227,9 @@ private:
   fcitx::InputContext* last_active_ic_ = nullptr;
   fcitx::InputContext* palette_menu_ic_ = nullptr;
   fcitx::InputContext* result_menu_ic_ = nullptr;
-  fcitx::KeyList trigger_keys_{fcitx::Key(FcitxKey_Alt_R)};
-  fcitx::KeyList command_keys_{fcitx::Key(FcitxKey_Control_R)};
-  fcitx::KeyList menu_keys_{fcitx::Key(FcitxKey_Shift_R)};
+  fcitx::KeyList trigger_keys_;
+  fcitx::KeyList command_keys_;
+  fcitx::KeyList menu_keys_;
 
   enum class HotkeyRole : std::uint8_t { None, Menu, Trigger, Command };
   struct HotkeyMatch {

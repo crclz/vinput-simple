@@ -175,7 +175,7 @@ void TestCommandTimeout() {
              "First event must be Error");
 }
 
-void TestEmptyOutputIsError() {
+void TestEmptyOutputIsNoContent() {
   CommandAsrProvider provider;
   provider.id = "test-batch-empty-output";
   provider.command = "/bin/sh";
@@ -190,11 +190,14 @@ void TestEmptyOutputIsError() {
   ExpectTrue(session != nullptr, "CreateSession failed");
 
   const bool ok = session->Finish(&error);
-  ExpectTrue(!ok, "Finish must fail on empty output");
+  ExpectTrue(ok, "Finish must succeed on empty output");
+  ExpectTrue(error.empty(), "Empty output must not report an error");
 
   const auto events = session->PollEvents();
-  ExpectTrue(!events.empty() && events[0].kind == vinput::daemon::asr::RecognitionEventKind::Error,
-             "First event must be Error");
+  ExpectTrue(!events.empty() &&
+                 events[0].kind == vinput::daemon::asr::RecognitionEventKind::FinalText,
+             "First event must be an empty FinalText");
+  ExpectTrue(events[0].text.empty(), "FinalText must be empty");
 }
 
 void TestCancel() {
@@ -257,7 +260,7 @@ int main() {
   TestBatchStderrAllLinesDelivered();
   TestCommandFailure();
   TestCommandTimeout();
-  TestEmptyOutputIsError();
+  TestEmptyOutputIsNoContent();
   TestCancel();
   TestStderrLocalizedTitleFromCache();
   std::cout << "All command batch tests passed successfully!\n";

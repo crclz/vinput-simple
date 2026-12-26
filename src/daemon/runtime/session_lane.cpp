@@ -285,6 +285,7 @@ DbusService::MethodResult SessionLane::Stop(bool ime, const std::string& scene_i
     attempt_.ime = ime;
     attempt_.pending_stop = PendingStop{.ime = ime, .scene_id = scene_id, .stop_at = Clock::now()};
     attempt_.stop_at = attempt_.pending_stop->stop_at;
+    attempt_.finalization_deadline = Clock::now() + deps_.finalization_timeout;
     phase_ = LanePhase::Stopping;
     if (deps_.event_sink != nullptr) {
       deps_.event_sink->OnStatusChanged(vinput::dbus::Status::Stopping, attempt_.ime);
@@ -297,6 +298,7 @@ DbusService::MethodResult SessionLane::Stop(bool ime, const std::string& scene_i
     attempt_.ime = ime;
     attempt_.pending_stop = PendingStop{.ime = ime, .scene_id = scene_id, .stop_at = Clock::now()};
     attempt_.stop_at = attempt_.pending_stop->stop_at;
+    attempt_.finalization_deadline = Clock::now() + deps_.finalization_timeout;
     phase_ = LanePhase::Stopping;
     FinishCaptureAndSubmitOrDiscard();
     return DbusService::MethodResult::Success();
@@ -427,22 +429,41 @@ void SessionLane::ProcessPendingEvents() {
   }
 
   CheckReadinessTimeout();
+  CheckRecordingDurationLimit();
   PollActiveSessionEvents();
+  CheckFinalizationTimeout();
   FlushRetiredSessions();
 }
 
 int SessionLane::NextTimeoutMs() const {
-  if ((phase_ != LanePhase::Starting && phase_ != LanePhase::Stopping) ||
-      attempt_.first_buffer_received || attempt_.first_buffer_timed_out || attempt_.source_eof ||
-      !attempt_.connect_returned_at.has_value()) {
+  std::optional<TimePoint> deadline;
+  const auto consider = [&deadline](TimePoint candidate) {
+    if (!deadline.has_value() || candidate < *deadline) {
+      deadline = candidate;
+    }
+  };
+
+  if ((phase_ == LanePhase::Starting || phase_ == LanePhase::Stopping) &&
+      !attempt_.first_buffer_received && !attempt_.first_buffer_timed_out &&
+      !attempt_.source_eof && attempt_.connect_returned_at.has_value()) {
+    consider(*attempt_.connect_returned_at + deps_.first_buffer_ready_timeout);
+  }
+  if (phase_ == LanePhase::Recording && attempt_.recording_published_at.has_value()) {
+    consider(*attempt_.recording_published_at + deps_.max_recording_duration);
+  }
+  if (attempt_.finalization_deadline.has_value() &&
+      (phase_ == LanePhase::Stopping || phase_ == LanePhase::Inferring ||
+       phase_ == LanePhase::Postprocessing)) {
+    consider(*attempt_.finalization_deadline);
+  }
+  if (!deadline.has_value()) {
     return -1;
   }
-  const auto deadline = *attempt_.connect_returned_at + deps_.first_buffer_ready_timeout;
   const auto now = Clock::now();
-  if (now >= deadline) {
+  if (now >= *deadline) {
     return 0;
   }
-  const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+  const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now);
   return static_cast<int>(std::max<std::chrono::milliseconds::rep>(1, remaining.count()));
 }
 
@@ -529,6 +550,7 @@ void SessionLane::HandleSourceEof(const SourceEofEvent& ev) {
     attempt_.pending_stop =
         PendingStop{.ime = attempt_.ime, .scene_id = scene_id, .stop_at = Clock::now()};
     attempt_.stop_at = attempt_.pending_stop->stop_at;
+    attempt_.finalization_deadline = Clock::now() + deps_.finalization_timeout;
     phase_ = LanePhase::Stopping;
     MaybeCompleteReadiness();
     return;
@@ -541,6 +563,7 @@ void SessionLane::HandleSourceEof(const SourceEofEvent& ev) {
     attempt_.pending_stop =
         PendingStop{.ime = attempt_.ime, .scene_id = scene_id, .stop_at = Clock::now()};
     attempt_.stop_at = attempt_.pending_stop->stop_at;
+    attempt_.finalization_deadline = Clock::now() + deps_.finalization_timeout;
     phase_ = LanePhase::Stopping;
     FinishCaptureAndSubmitOrDiscard();
   }
@@ -784,6 +807,62 @@ void SessionLane::CheckReadinessTimeout() {
   MaybeCompleteReadiness();
 }
 
+void SessionLane::CheckRecordingDurationLimit() {
+  if (phase_ != LanePhase::Recording || !attempt_.recording_published_at.has_value()) {
+    return;
+  }
+  const auto elapsed = Clock::now() - *attempt_.recording_published_at;
+  if (elapsed < deps_.max_recording_duration) {
+    return;
+  }
+  VLOG_INFO("recording reached maximum duration ({} ms), finalizing",
+            std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+  (void)Stop(attempt_.ime, attempt_.default_scene_id);
+}
+
+void SessionLane::CheckFinalizationTimeout() {
+  if (!attempt_.finalization_deadline.has_value() ||
+      (phase_ != LanePhase::Stopping && phase_ != LanePhase::Inferring &&
+       phase_ != LanePhase::Postprocessing)) {
+    return;
+  }
+  if (Clock::now() < *attempt_.finalization_deadline) {
+    return;
+  }
+  VLOG_ERROR("recognition finalization exceeded {} ms",
+             std::chrono::duration_cast<std::chrono::milliseconds>(deps_.finalization_timeout)
+                 .count());
+  CancelInFlightWork();
+  FailActiveAttempt(_("Recognition timed out."), /*abort_capture=*/true);
+}
+
+void SessionLane::CancelInFlightWork() {
+  std::shared_ptr<vinput::daemon::asr::RecognitionSession> in_flight_session;
+  std::shared_ptr<std::atomic<bool>> in_flight_cancel;
+  std::optional<WorkerTask> pending_task;
+  {
+    const std::scoped_lock lock(worker_mutex_);
+    in_flight_session = in_flight_session_;
+    in_flight_cancel = in_flight_cancel_flag_;
+    if (pending_task_.has_value()) {
+      pending_task = std::move(*pending_task_);
+      pending_task_.reset();
+    }
+  }
+  if (in_flight_cancel) {
+    in_flight_cancel->store(true, std::memory_order_release);
+  }
+  if (in_flight_session) {
+    in_flight_session->Cancel();
+  }
+  if (pending_task.has_value()) {
+    if (auto* order = std::get_if<ProcessOrderTask>(&*pending_task); order != nullptr &&
+        order->session) {
+      order->session->Cancel();
+    }
+  }
+}
+
 void SessionLane::MaybeCompleteReadiness() {
   if (phase_ != LanePhase::Starting && phase_ != LanePhase::Stopping) {
     return;
@@ -865,9 +944,11 @@ void SessionLane::FinishCaptureAndSubmitOrDiscard() {
   if (total_samples < vinput::daemon::asr::kMinSamplesForRecognition) {
     VLOG_INFO("recording too short, skipping inference: {} samples ({:.1f} ms)", total_samples,
               static_cast<double>(total_samples) * 1000.0 / 16000.0);
-    // Stream clients only see the status line; report the drop explicitly so they can
-    // distinguish it from an empty recognition result.
-    if (!attempt_.ime && deps_.event_sink != nullptr) {
+    if (attempt_.ime && deps_.event_sink != nullptr) {
+      deps_.event_sink->OnRecognitionResult(vinput::result::Payload{}, /*ime=*/true);
+    } else if (deps_.event_sink != nullptr) {
+      // Stream clients only see the status line; report the drop explicitly so they can
+      // distinguish it from an empty recognition result.
       deps_.event_sink->OnStatusChanged(vinput::dbus::Status::Error, /*ime=*/false);
     }
     RetireSession(std::move(attempt_.asr_session));
@@ -878,10 +959,13 @@ void SessionLane::FinishCaptureAndSubmitOrDiscard() {
   if (!audio_buffer_.HasNonZeroSample()) {
     VLOG_WARN("captured {} audio samples are all zero; check capture device or mute state",
               total_samples);
-    if (attempt_.ime && deps_.event_sink != nullptr) {
-      deps_.event_sink->OnNotification(vinput::daemon::notify::MakeDaemonWarningNotification(
-          _("No audio signal captured. Check your microphone or switch source via 'vinput device "
-            "list' and 'vinput device use'.")));
+    if (attempt_.ime) {
+      if (deps_.event_sink != nullptr) {
+        deps_.event_sink->OnRecognitionResult(vinput::result::Payload{}, /*ime=*/true);
+      }
+      RetireSession(std::move(attempt_.asr_session));
+      TransitionToIdle(true);
+      return;
     }
   }
 

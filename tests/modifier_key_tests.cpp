@@ -513,34 +513,38 @@ void TestPaletteItemNotificationTitleAndProcMenu(TestInputContext& ic, VinputEng
 
 void TestInjectedPartialAndFocusTracking(fcitx::Instance& instance, TestInputContext& ic,
                                          VinputEngine& engine) {
-  std::cout << "--- 10. Testing Injected Partial Preedit and Focus Tracking (#737) ---\n";
+  std::cout << "--- 10. Testing Injected Partial Suppression and Focus Tracking (#737) ---\n";
 
-  // 1. Injected partial displays preedit when idle (no session)
+  // Clear the daemon-unavailable status left by the earlier offline hotkey test.
+  ic.inputPanel().setPreedit(fcitx::Text());
+
+  // 1. Injected partial must not display live transcript when idle (no session)
   engine.onInputContextFocusIn(&ic);
   engine.handleRecognitionPartial("hello remote");
-  expect(ic.inputPanel().preedit().toString() == "hello remote",
-         "Injected partial must display live preedit without active session");
+  expect(ic.inputPanel().preedit().toString().empty(),
+         "Injected partial must not display live preedit without active session");
 
-  // 2. Empty partial clears injected preedit
+  // 2. Empty partial must not create a preview
   engine.handleRecognitionPartial("");
-  expect(ic.inputPanel().preedit().toString().empty(), "Empty partial must clear live preedit");
+  expect(ic.inputPanel().preedit().toString().empty(),
+         "Empty partial must not create live preedit");
 
-  // 3. Focus out clears injected preedit
+  // 3. Focus out leaves no injected preview behind
   engine.handleRecognitionPartial("partial before blur");
-  expect(ic.inputPanel().preedit().toString() == "partial before blur",
-         "Preedit should be visible before blur");
+  expect(ic.inputPanel().preedit().toString().empty(),
+         "Injected partial must stay hidden before blur");
   engine.onInputContextFocusOut(&ic);
   expect(ic.inputPanel().preedit().toString().empty(),
-         "FocusOut must clear injected preedit when idle");
+         "FocusOut must leave no injected preedit when idle");
 
   // 4. FocusIn switches active input context without key event
   TestInputContext ic2(instance);
   engine.onInputContextFocusIn(&ic2);
   engine.handleRecognitionPartial("targeted to ic2");
-  expect(ic2.inputPanel().preedit().toString() == "targeted to ic2",
-         "Partial must route to newly focused input context (ic2)");
+  expect(ic2.inputPanel().preedit().toString().empty(),
+         "Partial must not be displayed in the newly focused input context (ic2)");
   engine.handleRecognitionPartial("");
-  expect(ic2.inputPanel().preedit().toString().empty(), "ic2 preedit cleared");
+  expect(ic2.inputPanel().preedit().toString().empty(), "ic2 preedit remains empty");
 
   // Switch back to ic
   engine.onInputContextFocusIn(&ic);
@@ -548,6 +552,10 @@ void TestInjectedPartialAndFocusTracking(fcitx::Instance& instance, TestInputCon
   // 5. Concurrent final injection does not destroy active recording session
   engine.enterRecordingStateForTest(&ic);
   expect(engine.isRecordingActive(), "Recording state should be active");
+  engine.handleRecognitionPartial("live partial for active session");
+  expect(ic.inputPanel().preedit().toString().find("live partial for active session") ==
+             std::string::npos,
+         "Active-session partial must not display its transcript");
 
   // Simulate an injected final recognition result while recording is active
   const std::string final_payload = vinput::result::Serialize(
@@ -568,7 +576,8 @@ void TestInjectedPartialAndFocusTracking(fcitx::Instance& instance, TestInputCon
   TestInputContext icB(instance);
   engine.onInputContextFocusIn(&icA);
   engine.handleRecognitionPartial("partial A");
-  expect(icA.inputPanel().preedit().toString() == "partial A", "icA displays partial");
+  expect(icA.inputPanel().preedit().toString().empty(),
+         "icA must not display an injected partial");
 
   // A blurs -> no focused context currently
   engine.onInputContextFocusOut(&icA);

@@ -31,16 +31,33 @@
 
 #include "config/vinput_config.h"
 #include "core/vinput.h"
+#include "clipboard_public.h"
 #include "notifications_public.h"
 
 using namespace vinput::dbus;
 
 namespace {
 
+class VinputFcitxService final : public fcitx::dbus::ObjectVTable<VinputFcitxService> {
+public:
+  explicit VinputFcitxService(VinputEngine* engine) : engine_(engine) {}
+
+  std::string DeliverText(const std::string& text) {
+    return engine_->DeliverTextToFocusedContext(text);
+  }
+
+private:
+  VinputEngine* engine_;
+  FCITX_OBJECT_VTABLE_METHOD(DeliverText, "DeliverText", "s", "s");
+};
+
 constexpr auto kStatusClock = 1; // POSIX CLOCK_MONOTONIC
 constexpr uint64_t kStatusSyncIntervalUsec = 200ULL * 1000;
 constexpr auto kPolledIdleRecoveryDelay =
     std::chrono::milliseconds(vinput::runtime::kDbusCallTimeoutMs);
+// Local customization: keep the streaming transcript out of the input panel.
+// Final results, context capture, and daemon provider behavior are unchanged.
+constexpr bool kShowLiveTranscriptPreview = false;
 std::string StartingPreeditText() {
   return _("... Starting ...");
 }
@@ -201,7 +218,7 @@ std::string LimitPreviewText(std::string_view text, int max_display_width) {
 
 std::string ComposeLivePreedit(const std::string& transcript_text, const std::string& fallback_text,
                                int max_display_width = 0) {
-  if (transcript_text.empty()) {
+  if (!kShowLiveTranscriptPreview || transcript_text.empty()) {
     return fallback_text;
   }
 
@@ -333,6 +350,49 @@ void VinputEngine::setupDBusWatcher() {
     onStatusChanged(msg);
     return true;
   });
+}
+
+void VinputEngine::setupDBusService() {
+  if (bus_ == nullptr) {
+    return;
+  }
+
+  delivery_service_ = std::make_unique<VinputFcitxService>(this);
+  if (!bus_->addObjectVTable(kFcitxObjectPath, kFcitxInterface, *delivery_service_)) {
+    VLOG_WARN("vinput: failed to register Fcitx delivery D-Bus object");
+    delivery_service_.reset();
+    return;
+  }
+
+  fcitx_service_name_owned_ =
+      bus_->requestName(kFcitxBusName,
+                        fcitx::Flags<fcitx::dbus::RequestNameFlag>{
+                            fcitx::dbus::RequestNameFlag::ReplaceExisting});
+  if (!fcitx_service_name_owned_) {
+    VLOG_WARN("vinput: failed to own D-Bus name {}", kFcitxBusName);
+    delivery_service_.reset();
+  } else {
+    VLOG_INFO("vinput: Fcitx delivery service ready on {}", kFcitxBusName);
+  }
+}
+
+std::string VinputEngine::DeliverTextToFocusedContext(const std::string& text) {
+  if (text.empty()) {
+    return kDeliveryResultFailed;
+  }
+
+  if (auto* ic = current_focused_ic_) {
+    ic->commitString(text);
+    return kDeliveryResultInserted;
+  }
+
+  auto* clipboard = instance_->addonManager().addon("clipboard", true);
+  if (clipboard == nullptr) {
+    VLOG_WARN("vinput: no focused input context and clipboard addon is unavailable");
+    return kDeliveryResultFailed;
+  }
+  clipboard->call<fcitx::IClipboard::setClipboard>("", text);
+  return kDeliveryResultClipboardSaved;
 }
 
 bool VinputEngine::callStartRecording() {
@@ -562,7 +622,9 @@ void VinputEngine::enterBusyState(fcitx::InputContext* ic, bool command_mode,
   session_->command_mode = command_mode;
   session_->raw_prev = effective_raw_prev;
   status_ic_ = ic;
-  if (!session_->raw_prev) {
+  if (!kShowLiveTranscriptPreview) {
+    updateVoicePresentation(ic, preedit_text);
+  } else if (!session_->raw_prev) {
     updateVoicePresentation(ic, preedit_text);
   } else if (postprocessing && !session_->transcript_text.empty()) {
     const auto transcript =
@@ -898,6 +960,9 @@ void VinputEngine::onRecognitionPartial(fcitx::dbus::Message& msg) {
 
 void VinputEngine::handleInjectedRecognitionPartial(fcitx::InputContext* ic,
                                                     const std::string& transcript_text) {
+  if (!kShowLiveTranscriptPreview) {
+    return;
+  }
   if (transcript_text.empty()) {
     if (status_ic_ == ic) {
       status_ic_ = nullptr;
@@ -938,6 +1003,9 @@ void VinputEngine::handleRecognitionPartial(const std::string& transcript_text) 
     return;
   }
 
+  if (!kShowLiveTranscriptPreview) {
+    return;
+  }
   updateVoicePresentation(ic, ComposeLivePreedit(transcript_text,
                                                  session.command_mode ? CommandingPreeditText()
                                                                       : RecordingPreeditText(),

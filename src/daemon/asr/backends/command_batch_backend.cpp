@@ -53,9 +53,9 @@ RecognitionEvent BuildResultEvent(const vinput::process::CommandResult& command_
   }
   std::string text = std::string(vinput::str::Trim(command_result.stdout_text));
   if (text.empty()) {
-    return {.kind = RecognitionEventKind::Error,
+    return {.kind = RecognitionEventKind::FinalText,
             .text = {},
-            .error = _("Command ASR provider returned no text.")};
+            .error = {}};
   }
   return {.kind = RecognitionEventKind::FinalText, .text = std::move(text), .error = {}};
 }

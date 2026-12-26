@@ -280,9 +280,8 @@ private:
     DrainEvents(std::chrono::milliseconds(0), nullptr);
 
     const bool cancelled = phase_ == Phase::Cancelled;
-    if (!saw_final_text_ && !first_error_.has_value() && !cancelled && !killed_by_us_) {
-      QueueError(_("Streaming ASR provider returned no text."));
-    }
+    // An empty transcript is a valid no-content outcome, not a recognition error.
+    // The lane maps it to its silent empty-result completion.
     phase_ = Phase::Completed;
     QueueCompleted();
     Terminate();

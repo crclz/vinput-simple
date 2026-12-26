@@ -1892,6 +1892,10 @@ msgstr "识别会话已取消。"
 msgid "Streaming ASR provider timed out."
 msgstr "流式 ASR 提供商超时。"
 
+#: src/daemon/runtime/session_lane.cpp
+msgid "Recognition timed out."
+msgstr "识别超时。"
+
 #: src/daemon/asr/runtime/backend_factory.cpp:97
 msgid "Unsupported ASR provider type: "
 msgstr "不支持的 ASR 提供商类型："

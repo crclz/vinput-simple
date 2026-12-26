@@ -26,6 +26,25 @@ constexpr const char* kSignalRecognitionResult = "RecognitionResult";
 constexpr const char* kSignalRecognitionPartial = "RecognitionPartial";
 constexpr const char* kSignalStatusChanged = "StatusChanged";
 constexpr const char* kSignalStreamEvent = "StreamEvent";
+constexpr const char* kSignalDeliveryResult = "DeliveryResult";
+constexpr const char* kSignalOverlayReset = "OverlayReset";
+constexpr const char* kSignalOverlayResult = "OverlayResult";
+
+// Delivery service exposed by the Fcitx5 addon. The daemon asks it to put the
+// final transcript into the focused input context, or into the clipboard when
+// no input context is focused.
+constexpr const char* kFcitxBusName = "org.vinput.Fcitx";
+constexpr const char* kFcitxObjectPath = "/org/vinput/Fcitx";
+constexpr const char* kFcitxInterface = "org.vinput.Fcitx";
+constexpr const char* kFcitxMethodDeliverText = "DeliverText";
+
+constexpr const char* kDeliveryResultInserted = "inserted";
+constexpr const char* kDeliveryResultClipboardSaved = "clipboard_saved";
+constexpr const char* kDeliveryResultClipboardFailed = "clipboard_failed";
+constexpr const char* kDeliveryResultFailed = "failed";
+
+constexpr const char* kOverlayResultNoContent = "no_content";
+constexpr const char* kOverlayResultError = "error";
 
 constexpr const char* kErrorOperationFailed = "org.vinput.Daemon.Error.OperationFailed";
 constexpr const char* kStatusIdle = "idle";

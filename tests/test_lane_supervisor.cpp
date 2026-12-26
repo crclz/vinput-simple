@@ -356,7 +356,7 @@ void TestPrimaryImeStatusAndClientBroadcastSequence() {
   TEST_ASSERT(supervisor.StartRecording().ok);
   TEST_ASSERT(supervisor.GetStatus() == vinput::dbus::kStatusStarting);
 
-  const std::vector<int16_t> pcm(8500, 0);
+  const std::vector<int16_t> pcm(8500, 100);
   primary_source.PushSamples(pcm);
   for (int i = 0; i < 50 && supervisor.GetStatus() != vinput::dbus::kStatusRecording; ++i) {
     supervisor.FlushDeferredActions();

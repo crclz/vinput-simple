@@ -45,6 +45,8 @@ public:
   bool ProcessOnce();
   void FlushEmitQueue(); // main thread only
   void EmitRecognitionResult(const std::string& text);
+  void EmitRecognitionResultForFcitx(const std::string& payload, const std::string& commit_text);
+  void EmitOverlayResult(const std::string& kind, const std::string& text);
   void EmitRecognitionPartial(const std::string& text);
   void EmitStatusChanged(const std::string& status);
   void EmitDesktopNotification(const vinput::notify::Notification& notification);
@@ -84,10 +86,20 @@ private:
   int notify_fd_ = -1;
 
   struct PendingEmit {
-    enum class Type : std::uint8_t { Result, Partial, Status, DesktopNotification, StreamEvent };
+    enum class Type : std::uint8_t {
+      Result,
+      ResultForFcitx,
+      OverlayResult,
+      Partial,
+      Status,
+      DesktopNotification,
+      StreamEvent
+    };
     Type type = Type::Result;
     std::string client_id;
     std::string payload;
+    std::string delivery_text;
+    std::string overlay_kind;
     vinput::notify::Notification desktop_notification;
   };
 
