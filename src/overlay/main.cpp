@@ -1,6 +1,9 @@
 #include <QApplication>
 #include <QDBusConnection>
 #include <QDBusMessage>
+#include <QFont>
+#include <QFontMetrics>
+#include <QFrame>
 #include <QLabel>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -9,10 +12,17 @@
 
 #include <memory>
 #include <string>
+#include <algorithm>
 
 #include "common/dbus/dbus_interface.h"
 
 namespace {
+
+constexpr int kMinOverlayWidth = 120;
+constexpr int kMaxOverlayWidth = 560;
+constexpr int kMinOverlayHeight = 30;
+constexpr int kHorizontalPadding = 32;
+constexpr int kVerticalPadding = 8;
 
 QString serviceName() {
   return QString::fromUtf8(vinput::dbus::kBusName);
@@ -66,20 +76,30 @@ public:
     setWindowFlags(Qt::FramelessWindowHint | Qt::Tool | Qt::WindowDoesNotAcceptFocus |
                    Qt::WindowStaysOnTopHint);
     setAttribute(Qt::WA_TranslucentBackground);
+    setAttribute(Qt::WA_StyledBackground, true);
     setAttribute(Qt::WA_ShowWithoutActivating);
     setFocusPolicy(Qt::NoFocus);
-    setFixedSize(380, 56);
 
-    label_ = new QLabel(QStringLiteral("正在录音…"), this);
+    auto* panel = new QFrame(this);
+    panel->setObjectName(QStringLiteral("overlayPanel"));
+    panel->setFrameShape(QFrame::NoFrame);
+    label_ = new QLabel(panel);
     label_->setAlignment(Qt::AlignCenter);
     label_->setFocusPolicy(Qt::NoFocus);
     label_->setWordWrap(true);
+    QFont font = label_->font();
+    font.setPointSizeF(11.0);
+    label_->setFont(font);
+    auto* panelLayout = new QVBoxLayout(panel);
+    panelLayout->setContentsMargins(16, 4, 16, 4);
+    panelLayout->addWidget(label_);
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(16, 8, 16, 8);
-    layout->addWidget(label_);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(panel);
     setStyleSheet(QStringLiteral(
-        "QWidget { background-color: rgba(24, 24, 24, 225); border-radius: 18px; }"
-        "QLabel { color: white; font-size: 14pt; }"));
+        "#overlayPanel { background-color: rgb(11, 22, 38); border-radius: 14px; }"
+        "QLabel { color: white; }"));
+    SetMessage(QStringLiteral("正在录音"));
   }
 
   bool ConnectToDaemon() {
@@ -103,9 +123,7 @@ public:
 
   void ShowStartFailure(const QString& error) {
     terminal_handled_ = true;
-    if (label_ != nullptr) {
-      label_->setText(error.isEmpty() ? QStringLiteral("无法开始录音") : error);
-    }
+    SetMessage(error.isEmpty() ? QStringLiteral("无法开始录音") : error);
     QTimer::singleShot(2000, this, [] { QCoreApplication::quit(); });
   }
 
@@ -114,12 +132,13 @@ public:
     winId();
     if (auto* handle = windowHandle()) {
       if (auto* layer = LayerShellQt::Window::get(handle)) {
+        layer_ = layer;
         layer->setAnchors(LayerShellQt::Window::AnchorBottom);
         layer->setLayer(LayerShellQt::Window::LayerOverlay);
         layer->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
         layer->setActivateOnShow(false);
         layer->setExclusiveZone(0);
-        layer->setMargins(QMargins(0, 0, 0, 0));
+        layer->setMargins(QMargins(0, 0, 0, 6));
         layer->setDesiredSize(size());
         layer->setWantsToBeOnActiveScreen(true);
       }
@@ -134,14 +153,14 @@ private slots:
     }
     if (status == QString::fromUtf8(vinput::dbus::kStatusStarting) ||
         status == QString::fromUtf8(vinput::dbus::kStatusRecording)) {
-      label_->setText(QStringLiteral("正在录音…"));
+      SetMessage(QStringLiteral("正在录音"));
     } else if (status == QString::fromUtf8(vinput::dbus::kStatusStopping) ||
                status == QString::fromUtf8(vinput::dbus::kStatusInferring) ||
                status == QString::fromUtf8(vinput::dbus::kStatusPostprocessing)) {
-      label_->setText(QStringLiteral("正在识别…"));
+      SetMessage(QStringLiteral("正在识别"));
     } else if (status == QString::fromUtf8(vinput::dbus::kStatusError)) {
       terminal_handled_ = true;
-      label_->setText(QStringLiteral("语音输入出错"));
+      SetMessage(QStringLiteral("语音输入出错"));
       QTimer::singleShot(2000, this, [] { QCoreApplication::quit(); });
     } else if (status == QString::fromUtf8(vinput::dbus::kStatusIdle)) {
       // DeliveryResult is emitted separately after the final result. Wait for
@@ -164,12 +183,12 @@ private slots:
       return;
     }
     if (result == QString::fromUtf8(vinput::dbus::kDeliveryResultClipboardSaved)) {
-      label_->setText(QStringLiteral("已复制"));
+      SetMessage(QStringLiteral("已复制"));
     } else if (result ==
                QString::fromUtf8(vinput::dbus::kDeliveryResultClipboardFailed)) {
-      label_->setText(QStringLiteral("复制失败"));
+      SetMessage(QStringLiteral("复制失败"));
     } else {
-      label_->setText(QStringLiteral("未能将文本插入当前输入框"));
+      SetMessage(QStringLiteral("未能将文本插入当前输入框"));
     }
     QTimer::singleShot(2000, this, [] { QCoreApplication::quit(); });
   }
@@ -194,12 +213,41 @@ private slots:
       QCoreApplication::quit();
       return;
     }
-    label_->setText(text.isEmpty() ? QStringLiteral("语音输入出错") : text);
+    SetMessage(text.isEmpty() ? QStringLiteral("语音输入出错") : text);
     QTimer::singleShot(2000, this, [] { QCoreApplication::quit(); });
   }
 
 private:
+  void SetMessage(const QString& text) {
+    if (label_ == nullptr) {
+      return;
+    }
+    label_->setText(text);
+    UpdateOverlaySize();
+  }
+
+  void UpdateOverlaySize() {
+    if (label_ == nullptr) {
+      return;
+    }
+    const QFontMetrics metrics(label_->font());
+    const QString text = label_->text();
+    const int measured_width = metrics.horizontalAdvance(text);
+    const int width = std::clamp(measured_width + kHorizontalPadding + 8,
+                                 kMinOverlayWidth, kMaxOverlayWidth);
+    const int available_text_width = width - kHorizontalPadding;
+    const QRect bounds = metrics.boundingRect(
+        QRect(0, 0, available_text_width, 10000), Qt::TextWordWrap, text);
+    const int height = std::max(kMinOverlayHeight, bounds.height() + kVerticalPadding);
+
+    setFixedSize(width, height);
+    if (layer_ != nullptr) {
+      layer_->setDesiredSize(size());
+    }
+  }
+
   QLabel* label_ = nullptr;
+  LayerShellQt::Window* layer_ = nullptr;
   qulonglong own_session_ms_ = 0;
   bool terminal_handled_ = false;
 };
